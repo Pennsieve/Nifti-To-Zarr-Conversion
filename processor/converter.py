@@ -18,6 +18,8 @@ from skimage.transform import downscale_local_mean
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from processor.config import Config
+from processor import version
+from processor.nifti_metadata import ATTR_KEY, header_metadata, read_header_bytes
 
 log = logging.getLogger(__name__)
 
@@ -714,9 +716,15 @@ def convert_nifti_to_ome_zarr(input_path: str, output_path: str, config: Config)
             ],
         })
 
+    file_name = os.path.basename(input_path)
+    image_name = file_name
+    for ext in (".nii.gz", ".nii"):
+        if image_name.lower().endswith(ext):
+            image_name = image_name[: -len(ext)]
+            break
     root.attrs["multiscales"] = [{
         "version": "0.4",
-        "name": output_path,
+        "name": image_name,
         "axes": [
             {"name": "x", "type": "space", "unit": ome_unit},
             {"name": "y", "type": "space", "unit": ome_unit},
@@ -725,6 +733,17 @@ def convert_nifti_to_ome_zarr(input_path: str, output_path: str, config: Config)
         "datasets": datasets,
         "type": "downscale_local_mean",
     }]
+
+    # Our own block (OME-Zarr has no place for these), for the viewer's side panel:
+    # which converter wrote this, the source file and its on-disk type (stored as
+    # float32 here), and what the NIfTI header says (coordinate space, orientation in
+    # the file, description, intent...).
+    try:
+        block = header_metadata(read_header_bytes(input_path), file_name)
+    except Exception as e:  # metadata must never fail a conversion
+        log.warning(f"Could not read NIfTI header metadata: {e}")
+        block = {"source": {"file_name": file_name}}
+    root.attrs[ATTR_KEY] = {"converter": {"name": version.NAME, "version": version.VERSION}, **block}
 
     total_time = time.monotonic() - phase_start
     peak_rss = _rss_mb()

@@ -14,17 +14,27 @@ made by the NIfTI converter.
    sets the scale from it: 9 um -> 0.009 mm per voxel at level 0, doubling per
    level.
 
+3. Metadata (always, unless --no-metadata): the "pennsieve" block the converter
+   writes since v2.0.5 (see processor/nifti_metadata.py): converter name, source
+   file name and on-disk data type, value scaling, and what the NIfTI header says
+   (coordinate space, orientation in the file, description, intent, time points),
+   where the viewer's side panel reads it. It also replaces the image name, which
+   older versions set to the converter's temporary work path, with the file name.
+   A "patched" entry records the date and what changed.
+
 Only the root zarr.json is rewritten. Reads go through the Pennsieve API, so a
-dry run needs only a session token; --apply writes with boto3 and needs S3
+dry run needs only Pennsieve credentials; --apply writes with boto3 and needs S3
 write access.
 
 Usage:
-  export PENNSIEVE_SESSION_TOKEN=...
+  export PENNSIEVE_API_KEY=... PENNSIEVE_API_SECRET=...   # renews its session itself
+  # (or export PENNSIEVE_SESSION_TOKEN=..., which expires after about an hour)
   python patch_zarr_units.py packages.txt [--voxel-from-filename]
   python patch_zarr_units.py packages.txt [--voxel-from-filename] --apply --main-bucket <bucket>
 
 packages.txt: "N:package:... N:dataset:..." per line, or a run list with a
-"# DATASET_ID=N:dataset:..." header and one package ID per line.
+"# DATASET_ID=N:dataset:..." header and one package ID per line. Packages without
+a NIfTI source are skipped, so a list of all image packages works.
 """
 
 import argparse
@@ -34,9 +44,15 @@ import os
 import re
 import struct
 import sys
+import time
 import urllib.error
 import urllib.request
 import zlib
+
+# The converter's header reader (standard library only), so both write the same block
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from processor.nifti_metadata import ATTR_KEY, decompress_prefix, header_metadata  # noqa: E402
+from processor.version import NAME as CONVERTER_NAME  # noqa: E402
 
 API = os.environ.get("PENNSIEVE_API_HOST", "https://api.pennsieve.io")
 API2 = os.environ.get("PENNSIEVE_API2_HOST", "https://api2.pennsieve.io")
@@ -46,16 +62,43 @@ TO_MM = {"meter": 1000.0, "millimeter": 1.0, "micrometer": 0.001}
 MARKER = "units_patch"
 
 
-def _token():
+_session = {"token": None, "at": 0.0}
+
+
+def _login():
+    """Session token from PENNSIEVE_API_KEY/SECRET via Pennsieve's Cognito pool."""
+    pool = json.load(urllib.request.urlopen(f"{API}/authentication/cognito-config", timeout=60))["tokenPool"]
+    body = json.dumps({"AuthFlow": "USER_PASSWORD_AUTH", "ClientId": pool["appClientId"],
+                       "AuthParameters": {"USERNAME": os.environ["PENNSIEVE_API_KEY"],
+                                          "PASSWORD": os.environ["PENNSIEVE_API_SECRET"]}}).encode()
+    req = urllib.request.Request(f"https://cognito-idp.{pool['region']}.amazonaws.com/", data=body, headers={
+        "Content-Type": "application/x-amz-json-1.1",
+        "X-Amz-Target": "AWSCognitoIdentityProviderService.InitiateAuth"})
+    return json.load(urllib.request.urlopen(req, timeout=60))["AuthenticationResult"]["AccessToken"]
+
+
+def _token(refresh=False):
+    """API key/secret (renewed every 45 min, or on refresh) or a fixed PENNSIEVE_SESSION_TOKEN."""
+    if os.environ.get("PENNSIEVE_API_KEY") and os.environ.get("PENNSIEVE_API_SECRET"):
+        if refresh or not _session["token"] or time.time() - _session["at"] > 45 * 60:
+            _session["token"], _session["at"] = _login(), time.time()
+        return _session["token"]
     t = os.environ.get("PENNSIEVE_SESSION_TOKEN")
     if not t:
-        sys.exit("Set PENNSIEVE_SESSION_TOKEN")
+        sys.exit("Set PENNSIEVE_API_KEY and PENNSIEVE_API_SECRET (or PENNSIEVE_SESSION_TOKEN)")
     return t
 
 
 def api_get(url):
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {_token()}"})
-    return json.load(urllib.request.urlopen(req, timeout=60))
+    for attempt in (0, 1):
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {_token(refresh=attempt == 1)}"})
+        try:
+            return json.load(urllib.request.urlopen(req, timeout=60))
+        except urllib.error.HTTPError as e:
+            # An expired session shows up as 401 (or 403 on api2); log in again once
+            if e.code in (401, 403) and attempt == 0 and os.environ.get("PENNSIEVE_API_KEY"):
+                continue
+            raise
 
 
 def http_get(url, rng=None):
@@ -63,16 +106,20 @@ def http_get(url, rng=None):
     return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120).read()
 
 
+class NotNifti(Exception):
+    """The package has no NIfTI source, so this converter didn't make its assets."""
+
+
 def nifti_header(pkg):
-    """(filename, pixdim[1:4], unit name or None) from the source file's header."""
+    """(filename, pixdim[1:4], unit name or None, header bytes) from the source file's header."""
     srcs = [s["content"] for s in api_get(f"{API}/packages/{pkg}/sources")
             if s["content"].get("filename", "").lower().endswith((".nii", ".nii.gz"))]
+    if not srcs:
+        raise NotNifti("no NIfTI source file (not a NIfTI package)")
     if len(srcs) != 1:
         raise ValueError(f"{len(srcs)} NIfTI source files")
     url = api_get(f"{API}/packages/{pkg}/files/{srcs[0]['id']}")["url"]
-    b = http_get(url, (0, 65535))
-    if b[:2] == b"\x1f\x8b":
-        b = zlib.decompressobj(31).decompress(b)
+    b = decompress_prefix(http_get(url, (0, 65535)))
     if struct.unpack("<i", b[:4])[0] == 348:
         e = "<"
     elif struct.unpack(">i", b[:4])[0] == 348:
@@ -80,7 +127,7 @@ def nifti_header(pkg):
     else:
         raise ValueError("not a NIfTI-1 header")
     pixdim = struct.unpack(e + "8f", b[76:108])[1:4]
-    return srcs[0]["filename"], [float(v) for v in pixdim], NIFTI_UNITS.get(b[123] & 7)
+    return srcs[0]["filename"], [float(v) for v in pixdim], NIFTI_UNITS.get(b[123] & 7), b[:348]
 
 
 def close(a, b):
@@ -134,6 +181,36 @@ def plan(attrs, filename, pixdim, header_unit, from_filename):
     return out, note
 
 
+def is_converter_asset(attrs):
+    ms = (attrs.get("multiscales") or [None])[0]
+    return bool(ms) and ms.get("type") == "downscale_local_mean" and \
+        [a["name"] for a in ms.get("axes", [])] == ["x", "y", "z"]
+
+
+def with_metadata(attrs, hdr, filename):
+    """(attrs with the pennsieve block and image name brought up to date, note), or (None, why not)."""
+    old = dict(attrs.get(ATTR_KEY) or {})
+    block = dict(old)
+    block.pop("patched", None)
+    block.setdefault("converter", {"name": CONVERTER_NAME})  # the version that made it isn't known
+    block.update(header_metadata(hdr, filename))
+    ms = attrs["multiscales"][0]
+    stem = re.sub(r"\.nii(\.gz)?$", "", filename, flags=re.I)
+    rename = ms.get("name") != stem and ("/" in str(ms.get("name", "")) or not ms.get("name"))
+    if block == {k: v for k, v in old.items() if k != "patched"} and not rename:
+        return None, "already present"
+    out = dict(attrs)
+    out[ATTR_KEY] = block
+    if rename:
+        out["multiscales"] = [dict(ms, name=stem)] + attrs["multiscales"][1:]
+    n = block.get("nifti", {})
+    bits = [block["source"].get("data_type"), n.get("coordinate_space"),
+            f"orientation {n['orientation']['file']}" if "orientation" in n else None,
+            f"{n['time']['points']} time points" if "time" in n else None,
+            "name from file" if rename else None]
+    return out, ", ".join(b for b in bits if b)
+
+
 def read_packages(path):
     out, ds = [], None
     for line in open(path):
@@ -173,6 +250,8 @@ def main():
     ap.add_argument("--main-bucket", help="bucket for assets without a CloudFront prefix")
     ap.add_argument("--backup-dir", default="zarr_units_backups")
     ap.add_argument("--invalidations", default="cloudfront_invalidation_paths.txt")
+    ap.add_argument("--no-metadata", action="store_true",
+                    help="fix units only; don't add the pennsieve metadata block or fix the image name")
     a = ap.parse_args()
 
     s3 = None
@@ -195,7 +274,10 @@ def main():
             if not zarrs:
                 print(f"{pkg}\tSKIP no ready ome-zarr asset"); bump("skip")
                 continue
-            filename, pixdim, header_unit = nifti_header(pkg)
+            filename, pixdim, header_unit, hdr = nifti_header(pkg)
+        except NotNifti as e:
+            print(f"{pkg}\tSKIP {e}"); bump("skip")
+            continue
         except Exception as e:
             print(f"{pkg}\tERROR {type(e).__name__}: {e}"); bump("error")
             continue
@@ -205,15 +287,26 @@ def main():
             url = asset["asset_url"].rstrip("/") + "/"
             try:
                 doc = json.loads(http_get(url + "zarr.json" + q))
-                new_attrs, note = plan(doc.get("attributes", {}), filename, pixdim, header_unit,
-                                       a.voxel_from_filename)
+                attrs = doc.get("attributes", {})
+                units, note = plan(attrs, filename, pixdim, header_unit, a.voxel_from_filename)
+                meta, mnote = (None, None)
+                if not a.no_metadata and is_converter_asset(attrs):
+                    meta, mnote = with_metadata(units or attrs, hdr, filename)
             except Exception as e:
                 print(f"{tag}\tERROR {type(e).__name__}: {e}"); bump("error")
                 continue
+            new_attrs = meta or units
             if new_attrs is None:
-                print(f"{tag}\tSKIP {note}"); bump("skip")
+                print(f"{tag}\tSKIP units: {note}" + (f"; metadata: {mnote}" if mnote else "")); bump("skip")
                 continue
-            print(f"{tag}\t{'PATCH' if a.apply else 'WOULD PATCH'} {note}")
+            if meta is not None:
+                new_attrs[ATTR_KEY]["patched"] = {
+                    "by": "Nifti-To-Zarr-Conversion/scripts/patch_zarr_units.py",
+                    "date": datetime.date.today().isoformat(),
+                    "changes": (["units"] if units is not None else []) + ["pennsieve metadata"]}
+            print(f"{tag}\t{'PATCH' if a.apply else 'WOULD PATCH'}\n"
+                  f"\t\tunits: {note if units is not None else 'unchanged (' + note + ')'}\n"
+                  + (f"\t\tmetadata: {mnote}\n" if meta is not None else ""), end="")
             if a.apply:
                 try:
                     bucket, prefix = s3_location(url, a.main_bucket)
@@ -232,10 +325,15 @@ def main():
                     continue
             inval.append("/" + url.split("://", 1)[1].split("/", 1)[1] + "zarr.json")
             bump("patch")
+            if units is not None:
+                bump("units")
+            if meta is not None:
+                bump("metadata")
 
     with open(a.invalidations, "w") as f:
         f.write("\n".join(inval) + ("\n" if inval else ""))
-    print(f"\nSummary: {counts.get('patch', 0)} {'patched' if a.apply else 'to patch'}, "
+    print(f"\nSummary: {counts.get('patch', 0)} {'patched' if a.apply else 'to patch'} "
+          f"({counts.get('units', 0)} with a unit fix, {counts.get('metadata', 0)} with metadata), "
           f"{counts.get('skip', 0)} skipped, {counts.get('error', 0)} errors")
     if inval:
         print(f"CloudFront paths to invalidate ({len(inval)}): {a.invalidations}"

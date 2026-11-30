@@ -89,3 +89,46 @@ The processor supports AWS Lambda via `awslambdaric`. The `entrypoint.sh` detect
 - zarr 3.x
 - scikit-image
 - awslambdaric
+
+## Fixing outputs made by older versions
+
+`scripts/patch_zarr_units.py` updates the root `zarr.json` of OME-Zarr assets this
+converter has already made, so they match what the current version writes. Image
+chunks are never touched. Per asset it:
+
+- **Fixes the axis unit** of outputs from before the nifti-units fix, which were
+  always labeled millimeter even when the header said micron or meter. With
+  `--voxel-from-filename`, headers with no voxel size at all take it from the
+  file name (e.g. `…_9um_…`).
+- **Adds the `pennsieve` block** (v2.0.5+): converter name, source file name and
+  on-disk data type (outputs are stored as float32), value scaling, and what the
+  NIfTI header says (coordinate space, orientation in the file, description,
+  intent, time points), which the viewer's side panel shows. It also replaces the
+  image name, which older versions set to the converter's temporary work path,
+  with the file name. A `patched` entry records the date and what changed.
+
+The header is read from the source file with an HTTP range request (64 KB; the
+volume isn't downloaded). Assets that are already up to date, or weren't made by
+this converter, are skipped, so it's safe to run on a mixed list and to run again.
+
+Requirements: Python 3.10+, standard library for a dry run; `boto3` for `--apply`.
+
+```bash
+export PENNSIEVE_API_KEY=...  PENNSIEVE_API_SECRET=...   # renews its own session
+# packages.txt: "N:package:... N:dataset:..." per line, or a run list with a
+# "# DATASET_ID=N:dataset:..." header and one package ID per line
+
+python scripts/patch_zarr_units.py packages.txt                 # dry run: reports, writes nothing
+python scripts/patch_zarr_units.py packages.txt --apply --main-bucket <platform storage bucket>
+```
+
+`--apply` needs AWS credentials that can read and write the asset buckets. Assets
+under a `b11f440c/` CloudFront prefix are in `prd-sparc-storage-use1`; the others
+are in the platform's main storage bucket, given with `--main-bucket`. Before each
+write the script checks the S3 object still matches what CloudFront served, and
+saves the original to `--backup-dir` (default `zarr_units_backups/`), so a write
+can be undone by copying that file back.
+
+Afterwards, invalidate the CloudFront paths listed in
+`cloudfront_invalidation_paths.txt` on the assets distribution, or viewers keep
+the cached version until it expires. `--no-metadata` fixes units only.
