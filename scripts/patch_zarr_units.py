@@ -33,7 +33,8 @@ Usage:
   python patch_zarr_units.py packages.txt [--voxel-from-filename] --apply --main-bucket <bucket>
 
 packages.txt: "N:package:... N:dataset:..." per line, or a run list with a
-"# DATASET_ID=N:dataset:..." header and one package ID per line.
+"# DATASET_ID=N:dataset:..." header and one package ID per line. Packages without
+a NIfTI source are skipped, so a list of all image packages works.
 """
 
 import argparse
@@ -105,10 +106,16 @@ def http_get(url, rng=None):
     return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120).read()
 
 
+class NotNifti(Exception):
+    """The package has no NIfTI source, so this converter didn't make its assets."""
+
+
 def nifti_header(pkg):
     """(filename, pixdim[1:4], unit name or None, header bytes) from the source file's header."""
     srcs = [s["content"] for s in api_get(f"{API}/packages/{pkg}/sources")
             if s["content"].get("filename", "").lower().endswith((".nii", ".nii.gz"))]
+    if not srcs:
+        raise NotNifti("no NIfTI source file (not a NIfTI package)")
     if len(srcs) != 1:
         raise ValueError(f"{len(srcs)} NIfTI source files")
     url = api_get(f"{API}/packages/{pkg}/files/{srcs[0]['id']}")["url"]
@@ -268,6 +275,9 @@ def main():
                 print(f"{pkg}\tSKIP no ready ome-zarr asset"); bump("skip")
                 continue
             filename, pixdim, header_unit, hdr = nifti_header(pkg)
+        except NotNifti as e:
+            print(f"{pkg}\tSKIP {e}"); bump("skip")
+            continue
         except Exception as e:
             print(f"{pkg}\tERROR {type(e).__name__}: {e}"); bump("error")
             continue
