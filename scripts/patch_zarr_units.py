@@ -229,6 +229,22 @@ def read_packages(path):
     return out
 
 
+def shared_assets(packages):
+    """{asset id: packages} for ome-zarr assets listed under more than one package in
+    the list. Such an asset was made from one of those packages' files, but which one
+    isn't recorded, so it's left alone rather than given the wrong file name."""
+    owners = {}
+    for pkg, ds in packages:
+        try:
+            r = api_get(f"{API2}/packages/assets?package_id={pkg}&dataset_id={ds}")
+        except urllib.error.HTTPError:
+            continue  # reported in the main pass
+        for x in r["assets"]:
+            if x["asset_type"] == "ome-zarr":
+                owners.setdefault(x["id"], set()).add(pkg)
+    return {k: v for k, v in owners.items() if len(v) > 1}
+
+
 def s3_location(asset_url, main_bucket):
     path = asset_url.split("://", 1)[1].split("/", 1)[1].strip("/")
     first = path.split("/", 1)[0]
@@ -264,7 +280,9 @@ def main():
     def bump(k):
         counts[k] = counts.get(k, 0) + 1
 
-    for pkg, ds in read_packages(a.packages):
+    packages = read_packages(a.packages)
+    shared = shared_assets(packages)
+    for pkg, ds in packages:
         try:
             r = api_get(f"{API2}/packages/assets?package_id={pkg}&dataset_id={ds}")
             c = r["cloudfront"]
@@ -284,6 +302,10 @@ def main():
         for asset in zarrs:
             seen.add(asset["id"])
             tag = f"{pkg}\t{asset['id']}\t{filename}"
+            if asset["id"] in shared:
+                print(f"{tag}\tSKIP asset shared by {len(shared[asset['id']])} packages; "
+                      f"which source file it came from isn't known"); bump("skip")
+                continue
             url = asset["asset_url"].rstrip("/") + "/"
             try:
                 doc = json.loads(http_get(url + "zarr.json" + q))
