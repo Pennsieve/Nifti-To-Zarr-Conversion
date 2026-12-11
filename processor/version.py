@@ -2,4 +2,4 @@
 # zarr.json (attributes.pennsieve.converter), so later fixes can tell which outputs
 # a version's behavior applies to.
 NAME = "Nifti-To-Zarr-Conversion"
-VERSION = "v2.0.5"
+VERSION = "v2.0.6"

@@ -52,7 +52,7 @@ import zlib
 
 # The converter's header reader (standard library only), so both write the same block
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from processor.nifti_metadata import ATTR_KEY, decompress_prefix, header_metadata  # noqa: E402
+from processor.nifti_metadata import ATTR_KEY, VOXEL_SIZE_MISSING, decompress_prefix, header_metadata  # noqa: E402
 from processor.version import NAME as CONVERTER_NAME  # noqa: E402
 
 API = os.environ.get("PENNSIEVE_API_HOST", "https://api.pennsieve.io")
@@ -166,14 +166,14 @@ def close(a, b):
 
 
 def plan(attrs, filename, pixdim, header_unit, from_filename):
-    """Return (new_attrs or None, note)."""
+    """Return (new_attrs or None, note, voxel size in µm taken from the file name or None)."""
     ms = (attrs.get("multiscales") or [None])[0]
     if not ms:
-        return None, "no multiscales"
+        return None, "no multiscales", None
     if ms.get("type") != "downscale_local_mean" or [a["name"] for a in ms["axes"]] != ["x", "y", "z"]:
-        return None, "not written by the NIfTI converter"
+        return None, "not written by the NIfTI converter", None
     if ms.get("metadata", {}).get(MARKER):
-        return None, "already patched"
+        return None, "already patched", None
     cur_unit = ms["axes"][0].get("unit")
     scales = [next(t for t in d["coordinateTransformations"] if t["type"] == "scale")["scale"]
               for d in ms["datasets"]]
@@ -182,18 +182,20 @@ def plan(attrs, filename, pixdim, header_unit, from_filename):
     # possibly times the initial downsample factor). Check before trusting it.
     ratios = [s / p for s, p in zip(sorted(scales[0]), sorted(pixdim)) if p > 0]
     if len(ratios) != 3 or not all(close(r, ratios[0]) for r in ratios):
-        return None, f"level-0 scale {scales[0]} doesn't match header pixdim {pixdim}; check by hand"
+        return None, f"level-0 scale {scales[0]} doesn't match header pixdim {pixdim}; check by hand", None
 
     new_ms = json.loads(json.dumps(ms))
     no_size = header_unit is None and all(close(p, 1.0) for p in pixdim)
     m = re.search(r"(?<![\d.])(\d+(?:\.\d+)?)\s*(um|µm|micron)", filename, re.I)
+    from_name_um = None
 
     if header_unit and header_unit != cur_unit:
         for a in new_ms["axes"]:
             a["unit"] = header_unit
         note = f"unit {cur_unit} -> {header_unit} (header unit; scale unchanged)"
     elif no_size and from_filename and m:
-        mm = float(m.group(1)) / 1000.0
+        from_name_um = float(m.group(1))
+        mm = from_name_um / 1000.0
         for d in new_ms["datasets"]:
             t = next(t for t in d["coordinateTransformations"] if t["type"] == "scale")
             t["scale"] = [v * mm for v in t["scale"]]  # v is the pixel shrink factor here
@@ -202,14 +204,14 @@ def plan(attrs, filename, pixdim, header_unit, from_filename):
         note = f"no voxel size in header; {m.group(1)} um from file name -> level 0 {[round(v * mm, 6) for v in scales[0]]} mm"
     elif no_size:
         hint = f" (file name says {m.group(0)}; use --voxel-from-filename)" if m else ""
-        return None, f"header has no voxel size, asset says 1 {cur_unit}{hint}"
+        return None, f"header has no voxel size, asset says 1 {cur_unit}{hint}", None
     else:
-        return None, f"correct ({cur_unit}, voxel {pixdim})"
+        return None, f"correct ({cur_unit}, voxel {pixdim})", None
 
     new_ms.setdefault("metadata", {})[MARKER] = f"{note} ({datetime.date.today().isoformat()})"
     out = dict(attrs)
     out["multiscales"] = [new_ms] + attrs["multiscales"][1:]
-    return out, note
+    return out, note, from_name_um
 
 
 def is_converter_asset(attrs):
@@ -218,13 +220,24 @@ def is_converter_asset(attrs):
         [a["name"] for a in ms.get("axes", [])] == ["x", "y", "z"]
 
 
-def with_metadata(attrs, hdr, filename):
-    """(attrs with the pennsieve block and image name brought up to date, note), or (None, why not)."""
+def with_metadata(attrs, hdr, filename, voxel_um_from_name=None):
+    """(attrs with the pennsieve block and image name brought up to date, note), or (None, why not).
+
+    The header metadata marks a header with no voxel size (source.voxel_size "not in file").
+    When --voxel-from-filename set one, that is recorded instead (source.voxel_size_um).
+    """
     old = dict(attrs.get(ATTR_KEY) or {})
     block = dict(old)
     block.pop("patched", None)
     block.setdefault("converter", {"name": CONVERTER_NAME})  # the version that made it isn't known
     block.update(header_metadata(hdr, filename))
+    # A size set from the file name, now or by an earlier run, replaces the "not in file" mark
+    earlier = (old.get("source") or {}).get("voxel_size_um")
+    if voxel_um_from_name or earlier:
+        src = block.setdefault("source", {})
+        src.pop("voxel_size", None)
+        src["voxel_size_um"] = ({"value": [voxel_um_from_name] * 3, "from": "file name"}
+                                if voxel_um_from_name else earlier)
     ms = attrs["multiscales"][0]
     stem = re.sub(r"\.nii(\.gz)?$", "", filename, flags=re.I)
     rename = ms.get("name") != stem and ("/" in str(ms.get("name", "")) or not ms.get("name"))
@@ -235,10 +248,13 @@ def with_metadata(attrs, hdr, filename):
     if rename:
         out["multiscales"] = [dict(ms, name=stem)] + attrs["multiscales"][1:]
     n = block.get("nifti", {})
-    bits = [block["source"].get("data_type"), n.get("coordinate_space"),
+    src = block["source"]
+    bits = [src.get("data_type"), n.get("coordinate_space"),
             f"orientation {n['orientation']['file']}" if "orientation" in n else None,
             f"{n['time']['points']} time points" if "time" in n else None,
-            "name from file" if rename else None]
+            "name from file" if rename else None,
+            "voxel size marked not in file" if src.get("voxel_size") == VOXEL_SIZE_MISSING else None,
+            "voxel size recorded as from file name" if "voxel_size_um" in src else None]
     return out, ", ".join(b for b in bits if b)
 
 
@@ -344,10 +360,10 @@ def main():
             try:
                 doc = json.loads(http_get(url + "zarr.json" + q))
                 attrs = doc.get("attributes", {})
-                units, note = plan(attrs, filename, pixdim, header_unit, a.voxel_from_filename)
+                units, note, voxel_um = plan(attrs, filename, pixdim, header_unit, a.voxel_from_filename)
                 meta, mnote = (None, None)
                 if not a.no_metadata and is_converter_asset(attrs):
-                    meta, mnote = with_metadata(units or attrs, hdr, filename)
+                    meta, mnote = with_metadata(units or attrs, hdr, filename, voxel_um)
             except Exception as e:
                 print(f"{tag}\tERROR {type(e).__name__}: {e}"); bump("error")
                 continue
