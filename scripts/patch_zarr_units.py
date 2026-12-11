@@ -46,6 +46,7 @@ import struct
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 
@@ -56,7 +57,11 @@ from processor.version import NAME as CONVERTER_NAME  # noqa: E402
 
 API = os.environ.get("PENNSIEVE_API_HOST", "https://api.pennsieve.io")
 API2 = os.environ.get("PENNSIEVE_API2_HOST", "https://api2.pennsieve.io")
+CLIENT = "Nifti-To-Zarr-Conversion/scripts/patch_zarr_units.py"
 PREFIX_BUCKETS = {"b11f440c": "prd-sparc-storage-use1"}
+# The assets distribution's S3 origins all have this origin path, so a CloudFront
+# path /b11f440c/O367/D3405/... is the S3 key viewer-assets/O367/D3405/...
+ORIGIN_PATH = "viewer-assets"
 NIFTI_UNITS = {1: "meter", 2: "millimeter", 3: "micrometer"}  # xyzt_units & 7; 0 = unknown
 TO_MM = {"meter": 1000.0, "millimeter": 1.0, "micrometer": 0.001}
 MARKER = "units_patch"
@@ -101,6 +106,32 @@ def api_get(url):
             raise
 
 
+def api_post(url, body):
+    """POST JSON with the session token; renews the session once on 401/403, like api_get."""
+    data = json.dumps(body).encode()
+    for attempt in (0, 1):
+        req = urllib.request.Request(url, data=data, method="POST", headers={
+            "Authorization": f"Bearer {_token(refresh=attempt == 1)}",
+            "Content-Type": "application/json",
+            "X-Pennsieve-Client": CLIENT})
+        try:
+            return json.load(urllib.request.urlopen(req, timeout=60))
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403) and attempt == 0 and os.environ.get("PENNSIEVE_API_KEY"):
+                continue
+            raise
+
+
+def file_url(pkg, ds):
+    """Signed link to a package's source file, from the download service.
+
+    GET /packages/{id}/files/{file} was retired (410); a package is one file, and
+    purpose "view" keeps these header reads out of the download counts.
+    """
+    return api_post(f"{API2}/downloads/files/url?dataset_id={urllib.parse.quote(ds)}",
+                    {"packageId": pkg, "purpose": "view"})["url"]
+
+
 def http_get(url, rng=None):
     headers = {"Range": f"bytes={rng[0]}-{rng[1]}"} if rng else {}
     return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120).read()
@@ -110,7 +141,7 @@ class NotNifti(Exception):
     """The package has no NIfTI source, so this converter didn't make its assets."""
 
 
-def nifti_header(pkg):
+def nifti_header(pkg, ds):
     """(filename, pixdim[1:4], unit name or None, header bytes) from the source file's header."""
     srcs = [s["content"] for s in api_get(f"{API}/packages/{pkg}/sources")
             if s["content"].get("filename", "").lower().endswith((".nii", ".nii.gz"))]
@@ -118,7 +149,7 @@ def nifti_header(pkg):
         raise NotNifti("no NIfTI source file (not a NIfTI package)")
     if len(srcs) != 1:
         raise ValueError(f"{len(srcs)} NIfTI source files")
-    url = api_get(f"{API}/packages/{pkg}/files/{srcs[0]['id']}")["url"]
+    url = file_url(pkg, ds)
     b = decompress_prefix(http_get(url, (0, 65535)))
     if struct.unpack("<i", b[:4])[0] == 348:
         e = "<"
@@ -245,16 +276,17 @@ def shared_assets(packages):
     return {k: v for k, v in owners.items() if len(v) > 1}
 
 
-def s3_location(asset_url, main_bucket):
+def s3_location(asset_url, main_bucket, origin_path=ORIGIN_PATH):
     path = asset_url.split("://", 1)[1].split("/", 1)[1].strip("/")
     first = path.split("/", 1)[0]
+    root = origin_path.strip("/") + "/" if origin_path.strip("/") else ""
     if first in PREFIX_BUCKETS:
-        return PREFIX_BUCKETS[first], path.split("/", 1)[1]
+        return PREFIX_BUCKETS[first], root + path.split("/", 1)[1]
     if re.fullmatch(r"[0-9a-f]{8}", first):
         raise ValueError(f"unknown CloudFront prefix {first}; add it to PREFIX_BUCKETS")
     if not main_bucket:
         raise ValueError("asset has no CloudFront prefix; pass --main-bucket")
-    return main_bucket, path
+    return main_bucket, root + path
 
 
 def main():
@@ -264,6 +296,8 @@ def main():
                     help="for headers with no voxel size, take it from an 'NNum' in the file name")
     ap.add_argument("--apply", action="store_true", help="write the patched zarr.json files (default: dry run)")
     ap.add_argument("--main-bucket", help="bucket for assets without a CloudFront prefix")
+    ap.add_argument("--origin-path", default=ORIGIN_PATH,
+                    help=f"S3 key prefix of the CloudFront origins (default: {ORIGIN_PATH})")
     ap.add_argument("--backup-dir", default="zarr_units_backups")
     ap.add_argument("--invalidations", default="cloudfront_invalidation_paths.txt")
     ap.add_argument("--no-metadata", action="store_true",
@@ -292,7 +326,7 @@ def main():
             if not zarrs:
                 print(f"{pkg}\tSKIP no ready ome-zarr asset"); bump("skip")
                 continue
-            filename, pixdim, header_unit, hdr = nifti_header(pkg)
+            filename, pixdim, header_unit, hdr = nifti_header(pkg, ds)
         except NotNifti as e:
             print(f"{pkg}\tSKIP {e}"); bump("skip")
             continue
@@ -331,7 +365,7 @@ def main():
                   + (f"\t\tmetadata: {mnote}\n" if meta is not None else ""), end="")
             if a.apply:
                 try:
-                    bucket, prefix = s3_location(url, a.main_bucket)
+                    bucket, prefix = s3_location(url, a.main_bucket, a.origin_path)
                     key = prefix.rstrip("/") + "/zarr.json"
                     cur = s3.get_object(Bucket=bucket, Key=key)
                     body = cur["Body"].read()
