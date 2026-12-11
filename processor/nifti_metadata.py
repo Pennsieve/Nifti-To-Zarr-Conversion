@@ -8,7 +8,8 @@ with an HTTP range request (no nibabel, no download of the volume).
 NIfTI headers carry little beyond geometry, and most of what they do carry is
 written here when it's set:
   source:  file name, on-disk data type (the converter stores float32), value
-           scaling (scl_slope/scl_inter) when it isn't the identity
+           scaling (scl_slope/scl_inter) when it isn't the identity, and
+           voxel_size "not in file" when the header has no unit and pixdim 1 1 1
   nifti:   coordinate space (sform/qform code: scanner, aligned, Talairach,
            MNI 152...), orientation in the file (the converter reorients to RAS),
            description and aux_file text, intent (e.g. labels), time points and step
@@ -37,6 +38,19 @@ INTENTS = {  # nifti1.h NIFTI_INTENT_* codes
     2001: "Time series", 2002: "Node index", 2003: "RGB vector", 2004: "RGBA vector", 2005: "Shape",
 }
 TIME_UNITS = {8: "s", 16: "ms", 24: "µs"}
+# source.voxel_size when the header has no physical voxel size (the viewer reads it)
+VOXEL_SIZE_MISSING = "not in file"
+
+
+def voxel_size_in_header(xyzt_units, pixdim):
+    """False when the header records no voxel size: no spatial unit and pixdim 1 1 1.
+
+    pixdim defaults to 1, so with the unit unknown too, nothing says how big a voxel is.
+    patch_zarr_units.py uses the same test.
+    """
+    no_unit = (xyzt_units & 7) == 0
+    ones = all(abs(float(p) - 1.0) <= 1e-5 for p in pixdim[1:4])
+    return not (no_unit and ones)
 
 
 def read_header_bytes(path):
@@ -114,6 +128,10 @@ def header_metadata(hdr, file_name=None):
 
     if datatype in DATA_TYPES:
         source["data_type"] = DATA_TYPES[datatype]
+    if not voxel_size_in_header(xyzt, pixdim):
+        # The converter still writes a scale (1 per voxel, labeled millimeter, the
+        # NIfTI default); this tells the viewer it's a placeholder, not a measurement.
+        source["voxel_size"] = VOXEL_SIZE_MISSING
     # slope 0 means "no scaling" in NIfTI; 1 and 0 is the identity
     if math.isfinite(slope) and slope != 0.0 and (slope != 1.0 or (math.isfinite(inter) and inter != 0.0)):
         source["scaling"] = {"slope": _num(slope), "intercept": _num(inter)}
