@@ -72,7 +72,8 @@ def test_empty_header_gives_only_type():
     img.set_qform(None, code=0)
     img.set_sform(None, code=0)
     md = header_metadata(_header_bytes(img), "a.nii")
-    assert md == {"source": {"file_name": "a.nii", "data_type": "uint8"}}
+    # No unit and pixdim 1 1 1 as well, so the voxel size is marked missing
+    assert md == {"source": {"file_name": "a.nii", "data_type": "uint8", "voxel_size": "not in file"}}
 
 
 def test_gz_on_disk_and_range_prefix(tmp_path):
@@ -86,3 +87,20 @@ def test_gz_on_disk_and_range_prefix(tmp_path):
 
 def test_not_nifti():
     assert header_metadata(b"\0" * 348, "x") == {"source": {"file_name": "x"}}
+
+
+def test_voxel_size_not_in_header_is_marked():
+    # No spatial unit and pixdim 1 1 1: nothing says how big a voxel is
+    img = nib.Nifti1Image(np.zeros((4, 5, 6), np.uint8), np.eye(4))
+    img.header.set_xyzt_units(0, 0)
+    img.header.set_zooms((1, 1, 1))
+    assert header_metadata(_header_bytes(img), "x.nii")["source"]["voxel_size"] == "not in file"
+
+
+@pytest.mark.parametrize("unit,zooms", [("mm", (1, 1, 1)), (0, (0.009, 0.009, 0.009)), ("micron", (9, 9, 9))])
+def test_voxel_size_in_header_is_not_marked(unit, zooms):
+    # A unit, or a pixdim other than 1, is a size (an unknown unit means mm in NIfTI)
+    img = nib.Nifti1Image(np.zeros((4, 5, 6), np.uint8), np.diag([*zooms, 1]))
+    img.header.set_xyzt_units(unit, 0)
+    img.header.set_zooms(zooms)
+    assert "voxel_size" not in header_metadata(_header_bytes(img), "x.nii")["source"]
